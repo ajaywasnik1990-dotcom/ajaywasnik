@@ -1,20 +1,237 @@
----
-type: page
-title: About
-date: 2021-03-19
----
+<!--
+Quantman-style single-file web view (HTML + JS).
+INSTRUCTIONS:
+1) Open your Google Sheet -> File -> Share -> Publish to web -> choose the sheet tab -> format: CSV -> copy the published CSV URL.
+   Example CSV URL: https://docs.google.com/spreadsheets/d/e/2PACX-.../pub?output=csv
+2) Replace SHEET_CSV_URL below with your published CSV URL.
+3) This file can be opened locally (double-click) or hosted on a static host. Google Sheets CSV supports direct fetch (CORS usually allowed).
+4) Column assumptions (you can change indices in CONFIG):
+   - DATE_COL: 0 (first column) in YYYY-MM-DD format or DD/MM/YYYY. The script tries to parse both.
+   - PROFIT_COL: index of column that contains "profit" (numeric) for each row.
+   - OPTIONAL: If your sheet has header, set HAS_HEADER=true.
+5) Index prices: script tries to fetch from Yahoo Finance. If blocked by CORS, you can provide manual index symbols or use a simple proxy.
 
-# Your Name
+WHAT IT SHOWS:
+- Top live indices (NIFTY, BANKNIFTY) with last price
+- Yesterday's rows from the sheet and total profit for yesterday
+- Last total profit (cumulative) shown on bottom
+-->
 
-Hey, I'm a Senior Software Engineer at Company. I enjoy working with Next.js and crafting beautiful front-end experiences.
+<!doctype html>
+<html lang="hi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ProfitMakes - Kal ka view (Quantman style)</title>
+  <style>
+    body{font-family: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial; background:#0f172a;color:#e6eef8; margin:0;padding:20px}
+    .card{background:linear-gradient(135deg,#0b1220 0%,#0f172a 100%); border-radius:12px; padding:16px; box-shadow:0 6px 18px rgba(2,6,23,0.6);}
+    header{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+    .index-row{display:flex;gap:12px}
+    .index{padding:12px;border-radius:8px;background:rgba(255,255,255,0.02);min-width:150px}
+    table{width:100%;border-collapse:collapse;margin-top:12px}
+    th,td{padding:8px;text-align:left;border-bottom:1px solid rgba(255,255,255,0.04)}
+    .positive{color:#4ade80} .negative{color:#fb7185}
+    .big{font-size:20px;font-weight:700}
+    .muted{opacity:0.7;font-size:13px}
+    footer{margin-top:12px;display:flex;justify-content:space-between;align-items:center}
+  </style>
+</head>
+<body>
+  <div class="card" id="app">
+    <header>
+      <div>
+        <div class="big">ProfitMakes Algo — Kal ka View</div>
+        <div class="muted">Simple web view (Google Sheet se data) — Asia/Kolkata timezone</div>
+      </div>
+    </header>
 
-This portfolio is built with **Next.js** and a library called [Nextra](https://nextra.vercel.app/). It allows you to write Markdown and focus on the _content_ of your portfolio.
+    <section class="index-row" id="indices">
+      <div class="index" id="idx-nifty"><div class="muted">NIFTY</div><div id="nifty-price">--</div></div>
+      <div class="index" id="idx-bank"><div class="muted">BANK NIFTY</div><div id="bank-price">--</div></div>
+    </section>
 
-[**Deploy your own**](https://vercel.com/new/clone?demo-title=Portfolio+Starter+Kit&demo-description=Easily+create+a+portfolio+with+Next.js+and+Markdown.&demo-url=https%3A%2F%2Fdemo.vercel.blog%2F&demo-image=%2F%2Fimages.ctfassets.net%2Fe5382hct74si%2F2aC4eHLrOKmT4fnLfoNGK2%2F14b1e6bbe598ec023ffe85001d31e634%2FCleanShot_2022-04-11_at_23.12.01.png&project-name=Portfolio+Starter+Kit&repository-name=portfolio-starter-kit&repository-url=https%3A%2F%2Fgithub.com%2Fvercel%2Fnextjs-portfolio-starter&from=templates&skippable-integrations=1&teamCreateStatus=hidden) in a few minutes.
+    <section id="yesterday">
+      <h3 style="margin-top:14px">Kal (yesterday) ke trades / rows</h3>
+      <div class="muted">Date: <span id="yesterday-date">--</span></div>
+      <table id="rows-table">
+        <thead><tr><th>#</th><th>Date</th><th>Desc</th><th>Profit</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div style="margin-top:8px">Total Kal ka: <span id="y-total" class="big">--</span></div>
+    </section>
 
----
+    <footer>
+      <div class="muted">Last total (sheet): <span id="last-total">--</span></div>
+      <div class="muted">Updated: <span id="updated-time">--</span></div>
+    </footer>
+  </div>
 
-- Twitter [@yourname](https://twitter.com/yourname)
-- GitHub [@yourname](https://github.com/yourname)
-- Instagram [@yourname](https://instagram.com/yourname)
-- Email your@name.com
+
+<script>
+// ====== CONFIG - EDIT THESE ======
+const SHEET_CSV_URL = "REPLACE_WITH_YOUR_PUBLISHED_CSV_URL"; // REQUIRED
+const HAS_HEADER = true; // if your sheet has header row
+const DATE_COL = 0; // zero-based column index for date
+const DESC_COL = 1; // description column (optional)
+const PROFIT_COL = 2; // zero-based index for profit column (numeric)
+const INDEX_SYMBOLS = { nifty: "%5ENSEI", bank: "%5ENSEBANK" }; // Yahoo encoded symbols
+// ====== END CONFIG ======
+
+const app = document.getElementById('app');
+const yesterdayDateEl = document.getElementById('yesterday-date');
+const tbody = document.querySelector('#rows-table tbody');
+const yTotalEl = document.getElementById('y-total');
+const updatedTimeEl = document.getElementById('updated-time');
+const lastTotalEl = document.getElementById('last-total');
+const niftyPriceEl = document.getElementById('nifty-price');
+const bankPriceEl = document.getElementById('bank-price');
+
+function kolkataTodayISO(offsetDays=0){
+  const now = new Date();
+  const s = now.toLocaleString('en-CA', {timeZone:'Asia/Kolkata'}); // returns YYYY-MM-DD HH:MM:SS
+  const d = new Date(s);
+  d.setDate(d.getDate()+offsetDays);
+  const y = d.getFullYear();
+  const m = String(d.getMonth()+1).padStart(2,'0');
+  const day = String(d.getDate()).padStart(2,'0');
+  return `${y}-${m}-${day}`; // ISO date
+}
+
+function parseDateFlexible(txt){
+  if(!txt) return null;
+  txt = txt.trim();
+  // try ISO yyyy-mm-dd first
+  const iso = /^\d{4}-\d{2}-\d{2}$/;
+  const dmy = /^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}$/;
+  if(iso.test(txt)) return txt;
+  if(dmy.test(txt)){
+    const parts = txt.includes('/')?txt.split('/') : txt.split('-');
+    // assume dd/mm/yyyy
+    let dd = parts[0].padStart(2,'0');
+    let mm = parts[1].padStart(2,'0');
+    let yy = parts[2];
+    if(yy.length===2) yy = '20'+yy;
+    return `${yy}-${mm}-${dd}`;
+  }
+  // fallback try Date parse
+  const dt = new Date(txt);
+  if(!isNaN(dt)){
+    const y = dt.getFullYear(); const m = String(dt.getMonth()+1).padStart(2,'0'); const day = String(dt.getDate()).padStart(2,'0');
+    return `${y}-${m}-${day}`;
+  }
+  return null;
+}
+
+function numberify(v){
+  if(v==null) return 0;
+  if(typeof v==='number') return v;
+  const s = String(v).replace(/[^0-9.-]/g,'');
+  const n = parseFloat(s);
+  return isNaN(n)?0:n;
+}
+
+async function fetchSheet(){
+  if(!SHEET_CSV_URL || SHEET_CSV_URL.includes('REPLACE_WITH')){
+    tbody.innerHTML = '<tr><td colspan="4">Please set SHEET_CSV_URL in the code (publish sheet to web as CSV)</td></tr>';
+    return null;
+  }
+  try{
+    const res = await fetch(SHEET_CSV_URL);
+    const txt = await res.text();
+    return txt;
+  }catch(err){
+    tbody.innerHTML = `<tr><td colspan=4>Error fetching sheet: ${err.message}</td></tr>`;
+    return null;
+  }
+}
+
+function csvToRows(csv){
+  const lines = csv.split(/\r?\n/).filter(l=>l.trim().length>0);
+  const rows = lines.map(line=>{
+    // naive CSV split (works for simple CSV without commas inside fields)
+    const cols = line.split(',').map(c=>c.trim());
+    return cols;
+  });
+  if(HAS_HEADER) rows.shift();
+  return rows;
+}
+
+async function loadAndShow(){
+  const csv = await fetchSheet();
+  if(!csv) return;
+  const rows = csvToRows(csv);
+
+  // compute yesterday (Kolkata)
+  const yISO = kolkataTodayISO(-1);
+  yesterdayDateEl.textContent = yISO;
+
+  let yRows = [];
+  let lastTotal = 0;
+  rows.forEach((r,i)=>{
+    const rawDate = r[DATE_COL];
+    const parsed = parseDateFlexible(rawDate);
+    if(parsed) {
+      if(parsed===yISO) yRows.push({row:r, idx:i});
+    }
+    // accumulate last total from profit col
+    lastTotal += numberify(r[PROFIT_COL]);
+  });
+
+  // show yesterday rows
+  tbody.innerHTML = '';
+  let ysum = 0;
+  if(yRows.length===0){
+    tbody.innerHTML = '<tr><td colspan="4">Kal ke liye koi row nahi mili (sheet check karein)</td></tr>';
+  } else {
+    yRows.forEach((obj, idx)=>{
+      const r = obj.row;
+      const d = parseDateFlexible(r[DATE_COL])||r[DATE_COL];
+      const desc = r[DESC_COL]||'';
+      const p = numberify(r[PROFIT_COL]);
+      ysum += p;
+      const cls = p>=0? 'positive' : 'negative';
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${idx+1}</td><td>${d}</td><td>${desc}</td><td class="${cls}">${p.toFixed(2)}</td>`;
+      tbody.appendChild(tr);
+    });
+  }
+  yTotalEl.textContent = (ysum>=0?'+':'') + ysum.toFixed(2);
+  yTotalEl.className = ysum>=0? 'big positive' : 'big negative';
+  lastTotalEl.textContent = lastTotal.toFixed(2);
+  updatedTimeEl.textContent = new Date().toLocaleString('en-GB', {timeZone:'Asia/Kolkata'});
+
+  // try fetch indices
+  fetchIndices();
+}
+
+async function fetchIndices(){
+  try{
+    const url = `https://query1.finance.yahoo.com/v7/finance/quote?symbols=${INDEX_SYMBOLS.nifty},${INDEX_SYMBOLS.bank}`;
+    const r = await fetch(url);
+    const j = await r.json();
+    if(j && j.quoteResponse && j.quoteResponse.result){
+      const res = j.quoteResponse.result;
+      const nifty = res.find(x=>x.symbol && x.symbol.toUpperCase().includes('NSEI')) || res[0];
+      const bank = res.find(x=>x.symbol && x.symbol.toUpperCase().includes('NSEBANK')) || res[1];
+      if(nifty) niftyPriceEl.textContent = (nifty.regularMarketPrice||nifty.regularMarketPreviousClose||'--');
+      if(bank) bankPriceEl.textContent = (bank.regularMarketPrice||bank.regularMarketPreviousClose||'--');
+    } else {
+      niftyPriceEl.textContent='--'; bankPriceEl.textContent='--';
+    }
+  }catch(err){
+    // likely CORS or network error
+    niftyPriceEl.textContent='(index fetch failed)';
+    bankPriceEl.textContent='(index fetch failed)';
+  }
+}
+
+// initial load
+loadAndShow();
+
+// auto refresh every 60 seconds
+setInterval(loadAndShow, 60000);
+</script>
+
+</body>
+</html>
